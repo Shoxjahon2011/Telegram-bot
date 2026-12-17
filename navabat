@@ -1,0 +1,92 @@
+bot.send_message(
+        call.message.chat.id,
+        f"Tanlandi: {user_draft[uid]['service']} — {user_draft[uid]['day']} {tm_str}\n"
+        "Tasdiqlash uchun telefon raqamingizni tugma orqali yuboring:",
+        reply_markup=kb
+    )
+
+@bot.message_handler(content_types=["contact"])
+def handle_contact(message):
+    uid = message.from_user.id
+    draft = user_draft.pop(uid, None)
+    if not draft or "time" not in draft:
+        return
+
+    slot_dt = f"{draft['day']} {draft['time']}"
+    phone = message.contact.phone_number
+
+    # Takroriy band qilishdan himoya
+    cursor.execute("SELECT id FROM appointments WHERE slot_dt = ?", (slot_dt,))
+    if cursor.fetchone():
+        bot.send_message(message.chat.id, "Kechirasiz, bu vaqt hozirgina band qilindi.", reply_markup=types.ReplyKeyboardRemove())
+        return
+
+    cursor.execute(
+        "INSERT INTO appointments (user_id, service_name, slot_dt, phone, reminded) VALUES (?, ?, ?, ?, 0)",
+        (uid, draft["service"], slot_dt, phone)
+    )
+    conn.commit()
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ Band qilindi: {draft['day']} {draft['time']} ({draft['service']}).\n1 soat oldin eslatamiz!",
+        reply_markup=types.ReplyKeyboardRemove()
+    )
+
+@bot.message_handler(commands=["mening"])
+def cmd_my_bookings(message):
+    uid = message.from_user.id
+    cursor.execute("SELECT id, service_name, slot_dt FROM appointments WHERE user_id = ? ORDER BY slot_dt", (uid,))
+    rows = cursor.fetchall()
+    if not rows:
+        bot.reply_to(message, "Sizda faol yozuvlar yo‘q.")
+        return
+
+    for app_id, srv, slot_dt in rows:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("Bekor qilish", callback_data=f"delapp:{app_id}"))
+        bot.send_message(message.chat.id, f"📌 {slot_dt} — {srv}", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("delapp:"))
+def cb_delete_app(call):
+    app_id = int(call.data.split(":")[1])
+    uid = call.from_user.id
+    cursor.execute("DELETE FROM appointments WHERE id = ? AND user_id = ?", (app_id, uid))
+    conn.commit()
+    bot.edit_message_text("Yozuv bekor qilindi.", call.message.chat.id, call.message.message_id)
+
+@bot.message_handler(commands=["admin"])
+def cmd_admin(message):
+    if message.from_user.id != ADMIN_ID:
+        bot.reply_to(message, "Bu buyruq faqat admin uchun.")
+        return
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    cursor.execute("SELECT slot_dt, service_name, phone FROM appointments WHERE slot_dt LIKE ? ORDER BY slot_dt", (f"{today}%",))
+    rows = cursor.fetchall()
+    if not rows:
+        bot.send_message(message.chat.id, f"Bugun ({today}) yozuvlar yo‘q.")
+        return
+
+    txt = f"📋 **Bugungi jadval ({today}):**\n\n" + "\n".join(f"• {dt} — {srv} ({ph})" for dt, srv, ph in rows)
+    bot.send_message(message.chat.id, txt, parse_mode="Markdown")
+
+def reminder_loop():
+    while True:
+        now = datetime.now()
+        cursor.execute("SELECT id, user_id, service_name, slot_dt FROM appointments WHERE reminded = 0")
+        for app_id, uid, srv, slot_dt in cursor.fetchall():
+            try:
+                appt_time = datetime.strptime(slot_dt, "%Y-%m-%d %H:%M")
+                diff_minutes = (appt_time - now).total_seconds() / 60.0
+                if 0 < diff_minutes <= 60:
+                    bot.send_message(uid, f"⏰ Eslatma: {slot_dt} da «{srv}» bo‘yicha qabulingizga 1 soat qoldi!")
+                    cursor.execute("UPDATE appointments SET reminded = 1 WHERE id = ?", (app_id,))
+                    conn.commit()
+            except Exception:
+                pass
+        time.sleep(30)
+
+threading.Thread(target=reminder_loop, daemon=True).start()
+print("Navbat va qabul bot ishga tushdi...")
+bot.infinity_polling(skip_pending=True)
