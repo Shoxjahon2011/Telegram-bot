@@ -1,0 +1,55 @@
+text = (
+        f"🌤 {city}: {temp:+.0f}°C\n"
+        f"Yog‘in ehtimoli: {rain}% | Shamol: {wind:.0f} km/s\n\n"
+        f"{advice_text(temp, rain, wind, code)}"
+    )
+    bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+@bot.message_handler(commands=["prognoz"])
+def cmd_forecast(message):
+    uid = message.from_user.id
+    cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (uid,))
+    conn.commit()
+    cursor.execute("SELECT city, lat, lon FROM users WHERE user_id = ?", (uid,))
+    city, lat, lon = cursor.fetchone()
+
+    daily = fetch_weather(lat, lon)["daily"]
+    lines = [f"📅 **{city} — 3 kunlik prognoz:**\n"]
+    for i in range(len(daily["time"])):
+        d = daily["time"][i]
+        t_max = daily["temperature_2m_max"][i]
+        t_min = daily["temperature_2m_min"][i]
+        r_prob = daily["precipitation_probability_max"][i] or 0
+        lines.append(f"• {d}: {t_min:+.0f}°C .. {t_max:+.0f}°C (yog‘in {r_prob}%)")
+
+    bot.send_message(message.chat.id, "\n".join(lines), parse_mode="Markdown")
+
+def morning_weather_loop():
+    while True:
+        now = datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        if now.strftime("%H:%M") == "07:00":
+            cursor.execute("SELECT user_id, city, lat, lon, last_morning_date FROM users")
+            for uid, city, lat, lon, last_d in cursor.fetchall():
+                if last_d == today_str:
+                    continue
+                try:
+                    cur = fetch_weather(lat, lon)["current"]
+                    temp = cur["temperature_2m"]
+                    rain = cur.get("precipitation_probability") or 0
+                    wind = cur["wind_speed_10m"]
+                    code = cur["weather_code"]
+                    msg = (
+                        f"☀️ Xayrli tong! {city}: {temp:+.0f}°C, yog‘in ehtimoli {rain}%\n"
+                        f"{advice_text(temp, rain, wind, code)}"
+                    )
+                    bot.send_message(uid, msg)
+                    cursor.execute("UPDATE users SET last_morning_date = ? WHERE user_id = ?", (today_str, uid))
+                    conn.commit()
+                except Exception:
+                    pass
+        time.sleep(20)
+
+threading.Thread(target=morning_weather_loop, daemon=True).start()
+print("Ob-havo maslahatchisi bot ishga tushdi...")
+bot.infinity_polling(skip_pending=True)
